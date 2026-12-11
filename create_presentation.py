@@ -111,10 +111,11 @@ add_text_box(slide1, 0.8, 3.5, 10, 0.5,
 # 데이터 요약 박스
 add_rounded_rect(slide1, 0.8, 4.5, 11.7, 1.4, RGBColor(0x1E, 0x29, 0x3B))
 tf1 = add_text_box(slide1, 1.0, 4.6, 11.3, 1.2, "", font_size=13)
-add_para(tf1, "현재 구현", font_size=14, color=BLUE, bold=True, space_before=4)
-add_para(tf1, "• 15개 버스 노선 (광역 5, 시내 6, 순환 1, 지선 1) · 33개 정류장", font_size=12, color=WHITE, space_before=4)
-add_para(tf1, "• 노선별 정류장 검색 · 운행 방향 선택 · 노선 정보 조회", font_size=12, color=WHITE)
-add_para(tf1, "• 예측 과정 STEP 1~4 시각화 · 변동계수(CV) 기반 신뢰도 · 데이터 구분 라벨", font_size=12, color=WHITE)
+add_para(tf1, "현재 구현 (v4.0)", font_size=14, color=BLUE, bold=True, space_before=4)
+add_para(tf1, "• 15개 버스 노선 (광역 5, 시내 6, 순환 1, 지선 1) · 33개 정류장 — 실제 울산시 정보 기반", font_size=12, color=WHITE, space_before=4)
+add_para(tf1, "• 모던 도시 교통 플랫폼 스타일 UI/UX — 일관된 색상·타이포그래피·여백", font_size=12, color=WHITE)
+add_para(tf1, "• 노선별 정류장 필터링 · 운행 방향 선택 · 예측 과정 STEP 1~4 시각화", font_size=12, color=WHITE)
+add_para(tf1, "• 변동계수(CV) 기반 신뢰도 · 데이터 구분 라벨 · 로딩/빈/오류 상태 일관된 디자인", font_size=12, color=WHITE)
 
 add_text_box(slide1, 0.8, 6.5, 8, 0.3, 
              "https://busai-ulsan.vercel.app  ·  github.com/yyio-crypto/busai-ulsan", 

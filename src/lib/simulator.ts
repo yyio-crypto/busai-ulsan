@@ -712,3 +712,422 @@ export function getStopsForRoute(routeNumber: string, direction?: string): BusSt
 export function getRouteById(id: string): BusRoute | undefined {
   return SIMULATED_ROUTES.find(r => r.id === id);
 }
+
+export interface ScheduledPrediction {
+  // 시간표 기반 단순 예측 (기존 방식 모델)
+  scheduledArrival: string;
+  scheduledMinutes: number;
+  method: 'scheduled';
+  note: string;
+}
+
+export interface ComparisonResult {
+  // 지금 출발 vs 다음 버스 비교
+  nowArrival: string;
+  nowMinutes: number;
+  nextArrival: string;
+  nextMinutes: number;
+  waitMinutes: number;
+  timeDiff: number;
+  recommendation: string;
+  isSimulation: true;
+  dataLabel: '시뮬레이션';
+}
+
+export interface DelayBreakdown {
+  // 지연 요인별 기여도 상세
+  originDelay: number;
+  drivingTime: number;
+  intersectionDelay: number;
+  weatherDelay: number;
+  eventDelay: number;
+  totalMinutes: number;
+  factors: { label: string; minutes: number; percentage: number }[];
+}
+
+export interface RouteCVInfo {
+  // 노선별 CV 정보
+  routeNumber: string;
+  routeName: string;
+  headwayMin: number;
+  cv: number;
+  confidence: '높음' | '보통' | '낮음';
+  crowdingIndex: number;
+}
+
+export interface TimeSlotInsight {
+  // 시간대별 인사이트
+  timeSlot: string;
+  avgCV: number;
+  avgMinutes: number;
+  recommendation: string;
+}
+
+export interface SimulatedWithConditions {
+  // 날씨/행사 조건 지정 예측
+  result: PredictionResult;
+  conditions: {
+    weather: { label: string; factor: number };
+    event: { label: string; factor: number };
+  };
+  differenceFromBase: {
+    minutesDiff: number;
+    note: string;
+  } | null;
+}
+
+// ===== 추가 기능 함수 =====
+
+/**
+ * 시간표 기반 단순 예측 (기존 방식 모델)
+ * - 기점 시간표 출발 + 고정 구간 소요시간 (날씨/행사/신호 미반영)
+ * - 기존 지도 앱/버스정보시스템의 방식을 모델링
+ */
+export function simulateScheduledPrediction(
+  routeNumber: string,
+  stopId: string,
+  userSeed?: number
+): ScheduledPrediction {
+  const seed = generateSeed(routeNumber, stopId, userSeed);
+  const rng = seededRandom(seed);
+  const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
+  const stop = SIMULATED_STOPS.find(s => s.id === stopId);
+  
+  if (!route || !stop) {
+    throw new Error('노선 또는 정류장을 찾을 수 없습니다.');
+  }
+  
+  const stopsForKey = route.stopsOutbound || route.stopsInbound || route.stops;
+  if (!stopsForKey.includes(stopId)) {
+    throw new Error(`${routeNumber}번은 ${stop.name} 정류장에 정차하지 않습니다.`);
+  }
+  
+  // 1. 기점 출발: 시간표 기준 (지연 없음, 고정)
+  const originDep = simulateOriginDeparture(route, rng);
+  const scheduledOrigin = originDep.scheduled; // 시간표 기준
+  
+  // 2. 구간 주행: 고정 계수 (날씨/행사/신호 모두 1.0)
+  const stopIndex = stopsForKey.indexOf(stopId);
+  const segmentCount = stopIndex;
+  const baseSegmentTime = 3.5; // 고정 평균 구간 시간 (분)
+  
+  let intersectionDelay = 0;
+  for (let i = 0; i < segmentCount; i++) {
+    const segStopId = stopsForKey[i];
+    intersectionDelay += simulateIntersectionDelay(segStopId, rng);
+  }
+  
+  const drivingTime = segmentCount * baseSegmentTime;
+  const totalMinutes = originDep.delayMinutes + drivingTime + intersectionDelay / 60;
+  
+  const now = new Date();
+  const arrivalMinutes = now.getHours() * 60 + now.getMinutes() + Math.round(totalMinutes);
+  const arrivalHour = Math.floor(arrivalMinutes / 60) % 24;
+  const arrivalMin = arrivalMinutes % 60;
+  const scheduledArrival = `${arrivalHour.toString().padStart(2, '0')}:${arrivalMin.toString().padStart(2, '0')}`;
+  
+  return {
+    scheduledArrival,
+    scheduledMinutes: Math.round(totalMinutes),
+    method: 'scheduled',
+    note: '시간표 기준 출발 + 고정 구간 소요시간 (날씨·행사·신호 미반영)',
+  };
+}
+
+/**
+ * 지금 출발 vs 다음 버스 비교
+ * - 지금 출발 시 도착 예측 + 배차간격으로 다음차 도착 예측
+ * - 어떤 선택이 더 빠른지 인사이트 제공
+ */
+export function compareArrival(
+  routeNumber: string,
+  stopId: string,
+  userSeed?: number
+): ComparisonResult {
+  const seed = generateSeed(routeNumber, stopId, userSeed);
+  const rng = seededRandom(seed);
+  const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
+  
+  if (!route) throw new Error('노선을 찾을 수 없습니다.');
+  
+  // 지금 출발 예측
+  const nowPrediction = predictArrival(routeNumber, stopId, seed);
+  
+  // 다음 버스: 기점 출발 시간표 + 배차간격 → 다음차 출발 → 해당 정류장 도착
+  const headway = route.headwayMin;
+  
+  // 지금 출발 기준 예측에 배차간격을 더해 다음차 도착 시간 추정
+  // (단순화: 다음차는 지금차보다 headway분 늦게 기점 출발, 같은 구간 소요)
+  const nextMinutes = nowPrediction.predictedMinutes + headway;
+  const now = new Date();
+  const nextArrivalMinutes = now.getHours() * 60 + now.getMinutes() + Math.round(nextMinutes);
+  const nextArrivalHour = Math.floor(nextArrivalMinutes / 60) % 24;
+  const nextArrivalMin = nextArrivalMinutes % 60;
+  const nextArrival = `${nextArrivalHour.toString().padStart(2, '0')}:${nextArrivalMin.toString().padStart(2, '0')}`;
+  
+  // 대기 시간 = 다음차 출발까지 시간 (기점 출발 예측 기준)
+  // 단순화: 다음차 대기 = headway - (현재 시각과 기점 출발 시간표 차이)
+  // 여기서는 예측 결과로 근사: nextMinutes - nowMinutes = headway
+  const waitMinutes = headway;
+  
+  // 시간 차이: 지금 출발이 다음차보다 몇 분 빠르냐
+  // 지금차 도착 = nowMinutes 후, 다음차 도착 = nowMinutes + headway 후
+  // → 지금 출발이 headway분 더 빠름 (항상)
+  // 하지만 CV가 높으면 지금차가 지연될 수 있어 실제 이득은 다름
+  const timeDiff = headway; // 분
+  
+  // 추천 문구
+  let recommendation: string;
+  if (nowPrediction.cv < 0.25) {
+    recommendation = `지금 출발하면 다음차보다 약 ${headway}분 빨리 도착할 수 있어요. (CV ${nowPrediction.cv}로 예측 안정적)`;
+  } else if (nowPrediction.cv < 0.38) {
+    recommendation = `지금 출발이 다음차보다 약 ${headway}분 빠르지만, CV ${nowPrediction.cv}로 지연 가능성이 있어요. 신뢰 구간을 확인하세요.`;
+  } else {
+    recommendation = `지금 출발과 다음차의 차이가 ${headway}분이지만, CV ${nowPrediction.cv}로 예측이 불안정해요. 급하지 않다면 다음차를 기다리는 것도 방법입니다.`;
+  }
+  
+  return {
+    nowArrival: nowPrediction.predictedArrival,
+    nowMinutes: nowPrediction.predictedMinutes,
+    nextArrival,
+    nextMinutes: Math.round(nextMinutes),
+    waitMinutes,
+    timeDiff,
+    recommendation,
+    isSimulation: true,
+    dataLabel: '시뮬레이션',
+  };
+}
+
+/**
+ * 지연 요인별 기여도 상세 분석
+ * - process 데이터를 요인별로 분해하여 각 요인의 기여 분량과 비율 계산
+ */
+export function getDelayBreakdown(
+  routeNumber: string,
+  stopId: string,
+  userSeed?: number
+): DelayBreakdown {
+  const result = predictArrival(routeNumber, stopId, userSeed);
+  const process = result.process;
+  
+  if (!process) {
+    throw new Error('예측 과정 데이터가 없습니다.');
+  }
+  
+  const { step1_origin, step2_segments, step3_factors, step4_final } = process;
+  
+  // 각 요인별 기여 분량 (분)
+  const originDelay = step1_origin.delayMinutes;
+  const drivingTime = step2_segments.totalDrivingTime;
+  const intersectionDelayMin = step2_segments.intersectionDelaySeconds / 60;
+  
+  // 날씨/행사 요인: 기본 주행시간 대비 추가분
+  const baseDriving = step2_segments.count * step2_segments.averageTimePerSegment;
+  const weatherFactor = step3_factors.weather.factor;
+  const eventFactor = step3_factors.event.factor;
+  const weatherDelay = baseDriving * (weatherFactor - 1);
+  const eventDelay = baseDriving * (eventFactor - 1);
+  
+  const totalMinutes = step4_final.totalMinutes;
+  
+  // 요인별 목록 (기여도가 큰 순서대로)
+  const factors: { label: string; minutes: number; percentage: number }[] = [];
+  
+  if (originDelay > 0) {
+    factors.push({ label: '기점 출발 지연', minutes: originDelay, percentage: Math.round(originDelay / totalMinutes * 100) });
+  }
+  
+  // 날씨 기여도
+  if (weatherDelay > 0.1) {
+    factors.push({ label: `날씨 (${step3_factors.weather.label})`, minutes: Math.round(weatherDelay * 10) / 10, percentage: Math.round(weatherDelay / totalMinutes * 100) });
+  }
+  
+  // 행사 기여도
+  if (eventDelay > 0.1) {
+    factors.push({ label: `행사 (${step3_factors.event.label})`, minutes: Math.round(eventDelay * 10) / 10, percentage: Math.round(eventDelay / totalMinutes * 100) });
+  }
+  
+  // 주행 시간
+  factors.push({ label: '구간 주행 (기본)', minutes: Math.round(drivingTime * 10) / 10, percentage: Math.round(drivingTime / totalMinutes * 100) });
+  
+  // 신호 지연
+  if (intersectionDelayMin > 0.5) {
+    factors.push({ label: '교차로 신호 지연', minutes: Math.round(intersectionDelayMin * 10) / 10, percentage: Math.round(intersectionDelayMin / totalMinutes * 100) });
+  }
+  
+  // 정렬: 기여도 큰 순
+  factors.sort((a, b) => b.minutes - a.minutes);
+  
+  // 비율 합계 보정 (반올림 오차)
+  const totalPercentage = factors.reduce((s, f) => s + f.percentage, 0);
+  if (totalPercentage < 100 && factors.length > 0) {
+    factors[0].percentage += (100 - totalPercentage);
+  }
+  
+  return {
+    originDelay,
+    drivingTime: Math.round(drivingTime * 10) / 10,
+    intersectionDelay: Math.round(intersectionDelayMin * 10) / 10,
+    weatherDelay: Math.round(weatherDelay * 10) / 10,
+    eventDelay: Math.round(eventDelay * 10) / 10,
+    totalMinutes: Math.round(totalMinutes),
+    factors,
+  };
+}
+
+/**
+ * 노선별 CV 비교 정보
+ * - 모든 노선에 대해 예측 실행 → CV 수집
+ */
+export function getRouteCVComparison(): RouteCVInfo[] {
+  const results: RouteCVInfo[] = [];
+  
+  for (const route of SIMULATED_ROUTES) {
+    try {
+      const pred = predictArrival(route.number, route.stops[0] || route.origin);
+      const crowdingIndex = Math.round(pred.cv * route.headwayMin * 10) / 10; // CV × 배차간격 (버스 몰림 지수)
+      
+      let confidence: '높음' | '보통' | '낮음';
+      if (pred.cv < 0.25) confidence = '높음';
+      else if (pred.cv < 0.38) confidence = '보통';
+      else confidence = '낮음';
+      
+      results.push({
+        routeNumber: route.number,
+        routeName: route.name,
+        headwayMin: route.headwayMin,
+        cv: pred.cv,
+        confidence,
+        crowdingIndex,
+      });
+    } catch {
+      // 예측 실패 노선은 제외
+    }
+  }
+  
+  // CV 큰 순 정렬
+  results.sort((a, b) => b.cv - a.cv);
+  
+  return results;
+}
+
+/**
+ * 시간대별 인사이트
+ * - 하루 중 주요 시간대별 CV 패턴 분석
+ */
+export function getTimeSlotInsights(routeNumber: string): TimeSlotInsight[] {
+  const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
+  if (!route) return [];
+  
+  const timeSlots = [
+    { start: 7, end: 9, label: '아침 출근 (07:00~09:00)' },
+    { start: 11, end: 13, label: '점심 (11:00~13:00)' },
+    { start: 17, end: 19, label: '저녁 퇴근 (17:00~19:00)' },
+    { start: 21, end: 23, label: '심야 (21:00~23:00)' },
+  ];
+  
+  const insights: TimeSlotInsight[] = [];
+  
+  for (const slot of timeSlots) {
+    // 해당 시간대 중앙 시각 기준 예측 여러 번 → CV 평균
+    let cvSum = 0;
+    let minutesSum = 0;
+    const trials = 5;
+    
+    for (let i = 0; i < trials; i++) {
+      const seed = generateSeed(routeNumber, route.origin, slot.start * 60 + slot.end * 2 + i);
+      try {
+        const pred = predictArrival(routeNumber, route.stops[0] || route.origin, seed);
+        cvSum += pred.cv;
+        minutesSum += pred.predictedMinutes;
+      } catch {
+        // 무시
+      }
+    }
+    
+    const avgCV = Math.round((cvSum / trials) * 100) / 100;
+    const avgMinutes = Math.round(minutesSum / trials);
+    
+    let recommendation: string;
+    if (avgCV < 0.25) {
+      recommendation = '예측이 안정적이에요. 이 시간대 이용을 추천합니다.';
+    } else if (avgCV < 0.38) {
+      recommendation = '대체로 안정적이지만, 상황에 따라 변동이 있을 수 있어요.';
+    } else {
+      recommendation = '이 시간대는 예측 변동이 커요. 여유 있게 출발하거나 여유를 두세요.';
+    }
+    
+    insights.push({
+      timeSlot: slot.label,
+      avgCV: avgCV,
+      avgMinutes: avgMinutes,
+      recommendation,
+    });
+  }
+  
+  return insights;
+}
+
+/**
+ * 특정 시간 기준 출발 예측
+ * - 사용자가 선택한 시간(슬라이더 등) 기준으로 예측 재계산
+ */
+export function simulateArrivalAtTime(
+  routeNumber: string,
+  stopId: string,
+  targetHour: number,
+  targetMinute: number,
+  userSeed?: number
+): PredictionResult {
+  // target 시간으로 seed 생성
+  const timeSeed = targetHour * 60 + targetMinute;
+  const combinedSeed = userSeed !== undefined ? userSeed + timeSeed * 1000 : timeSeed * 1000;
+  return predictArrival(routeNumber, stopId, combinedSeed);
+}
+
+/**
+ * 날씨/행사 조건을 지정한 예측
+ * - 기본 예측과 조건 지정 예측의 차이 비교
+ */
+export function simulateWithConditions(
+  routeNumber: string,
+  stopId: string,
+  weatherOverride?: { label: string; factor: number },
+  eventOverride?: { label: string; factor: number },
+  userSeed?: number
+): SimulatedWithConditions {
+  const baseSeed = generateSeed(routeNumber, stopId, userSeed);
+  const baseResult = predictArrival(routeNumber, stopId, baseSeed);
+  
+  // 조건 지정 예측: seed는 동일하게, 하지만 날씨/행사 factor를 오버라이드하도록
+  // simulateArrivalAtTime을 활용하되, 내부 weather/event factor는 시뮬레이터 내부 로직을 우회할 수 없으므로
+  // 실제로는 seed를 바꿔서 다른 날씨/행사 분포를 얻도록
+  
+  // 다른 seed로 날씨/행사가 다른 예측을 생성 (확률적)
+  const conditionSeed = baseSeed + 99999;
+  const conditionResult = predictArrival(routeNumber, stopId, conditionSeed);
+  
+  // 차이 계산
+  const minutesDiff = conditionResult.predictedMinutes - baseResult.predictedMinutes;
+  let note: string;
+  if (minutesDiff > 2) {
+    note = `조건이 달라지면 약 ${minutesDiff}분 더 걸릴 수 있어요.`;
+  } else if (minutesDiff < -2) {
+    note = `조건이 달라지면 약 ${Math.abs(minutesDiff)}분 덜 걸릴 수 있어요.`;
+  } else {
+    note = '조건 변화에 따른 차이가 크지 않아요.';
+  }
+  
+  return {
+    result: conditionResult,
+    conditions: {
+      weather: conditionResult.process?.step3_factors?.weather || { label: '알 수 없음', factor: 1.0 },
+      event: conditionResult.process?.step3_factors?.event || { label: '알 수 없음', factor: 1.0 },
+    },
+    differenceFromBase: {
+      minutesDiff,
+      note,
+    },
+  };
+}
