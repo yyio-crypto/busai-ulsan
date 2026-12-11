@@ -279,7 +279,7 @@ function simulateOriginDeparture(
   
   const predictedMinutes = scheduledMinutes + delayMinutes;
   const predictedHour = Math.floor(predictedMinutes / 60) % 24;
-  const predictedMin = predictedMinutes % 60;
+  const predictedMin = Math.floor(predictedMinutes) % 60;
   const predicted = `${predictedHour.toString().padStart(2, '0')}:${predictedMin.toString().padStart(2, '0')}`;
   
   // 앞차와의 간격 (변동이 있을 수 있음)
