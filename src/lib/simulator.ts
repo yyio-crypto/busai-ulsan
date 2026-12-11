@@ -1,8 +1,13 @@
 /**
- * BusAI 울산 — 시뮬레이션 예측 엔진
+ * BusAI 울산 — 시뮬레이션 예측 엔진 (개선판)
  * 
  * 실제 데이터 없이 개념을 시연하기 위한 확률적 시뮬레이션.
  * 향후 실제 데이터 연동 시 동일한 인터페이스로 교체 가능하도록 설계.
+ * 
+ * 개선 사항:
+ * - seed 기반 예측 재현성 확보 (동일 입력 → 동일 결과)
+ * - 예측 과정 단계별 데이터 반환 (과정 시각화 지원)
+ * - 시뮬레이션 가정 및 한계 명시
  */
 
 // ===== 시뮬레이션 데이터 =====
@@ -27,6 +32,38 @@ export interface BusRoute {
   description: string;
 }
 
+export interface PredictionFactors {
+  weather: { label: string; factor: number };
+  event: { label: string; factor: number };
+  intersectionDelay: number; // 초 단위 누적
+  originDelay: number; // 분 단위
+  segmentCount: number;
+  segmentTimePer: number; // 평균 구간 소요 시간(분)
+}
+
+export interface PredictionProcess {
+  step1_origin: {
+    scheduledTime: string;
+    predictedDeparture: string;
+    delayMinutes: number;
+  };
+  step2_segments: {
+    count: number;
+    averageTimePerSegment: number;
+    totalDrivingTime: number;
+    intersectionDelaySeconds: number;
+  };
+  step3_factors: PredictionFactors;
+  step4_final: {
+    totalMinutes: number;
+    predictedArrival: string;
+    predictedMinutesFromNow: number;
+    cv: number;
+    confidenceInterval: { min: number; max: number };
+    confidence: '높음' | '보통' | '낮음';
+  };
+}
+
 export interface PredictionResult {
   routeNumber: string;
   stopName: string;
@@ -35,13 +72,15 @@ export interface PredictionResult {
   confidence: '높음' | '보통' | '낮음';
   cv: number; // 변동계수
   isSimulation: true;
-  factors: string[]; // 예측에 반영된 요소
+  factors: string[]; // 예측에 반영된 요소 (요약)
   confidenceInterval: { min: number; max: number }; // 분 단위
   nextBusInfo?: {
     headway: number;
     gapToNext: number; // 앞차와의 간격(분)
     alert?: string;
   };
+  process?: PredictionProcess; // 예측 과정 (선택적 - 시각화용)
+  seed?: number; // 사용된 seed (재현성 정보)
 }
 
 // ===== 울산 시뮬레이션 정류장/노선 데이터 =====
@@ -120,7 +159,8 @@ const SIMULATED_ROUTES: BusRoute[] = [
 // ===== 예측 시뮬레이션 로직 =====
 
 /**
- * 현재 시간을 기준으로 랜덤 시드를 생성 (시뮬레이션 재현성 확보)
+ * 시드 기반 난수 생성기 (재현성 확보)
+ * 동일 seed → 동일 결과 보장
  */
 function seededRandom(seed: number): () => number {
   let s = seed;
@@ -131,11 +171,30 @@ function seededRandom(seed: number): () => number {
 }
 
 /**
+ * 해시 함수로 문자열 seed 생성 (노선+정류장 조합 기반 고정 seed)
+ * 동일 노선+정류장 조합 → 동일 예측 결과 재현
+ */
+function generateSeed(routeNumber: string, stopId: string, userSeed?: number): number {
+  if (userSeed !== undefined) return userSeed;
+  // 노선+정류장 조합의 해시
+  const str = `${routeNumber}-${stopId}`;
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash = hash & 0xFFFFFFFF;
+  }
+  // 양수 변환 및 범위 조정
+  return Math.abs(hash) % 100000 + 1;
+}
+
+/**
  * 교차로 신호 순환 주기 시뮬레이션
  * 각 교차로는 독립적인 신호 주기를 가지며, 평균 대기 시간을 계산
+ * 
+ * 가정: 각 정류장별 신호 주기 특성이 다름 (실제 데이터 기반 보정 필요)
  */
 function simulateIntersectionDelay(stopId: string, rng: () => number): number {
-  // 정류장별 신호 특성 차이
+  // 정류장별 신호 특성 차이 (시뮬레이션 파라미터)
   const baseDelays: Record<string, number> = {
     unist: 45,        // 울산대 - 신호 많고 정체 심함
     'ulsan-station': 20, // 울산역 - 비교적 원활
@@ -155,6 +214,12 @@ function simulateIntersectionDelay(stopId: string, rng: () => number): number {
 
 /**
  * 날씨 계수 시뮬레이션
+ * 
+ * 가정: 날씨에 따른 지연 비율은 교통공학 경험적 기준 참고
+ * - 맑음: 기준 (1.0)
+ * - 흐림: 미세 영향 (1.05)
+ * - 비: 제동거리 증가, 시야 저하 (1.15)
+ * - 폭우/안개: 심각한 지연 (1.3)
  */
 function simulateWeatherFactor(rng: () => number): { label: string; factor: number } {
   const r = rng();
@@ -166,7 +231,9 @@ function simulateWeatherFactor(rng: () => number): { label: string; factor: numb
 
 /**
  * 축제/행사 계수 시뮬레이션
- * 특정 노선/정류장에 이벤트가 있으면 지연
+ * 
+ * 가정: 특정 노선/정류장에 이벤트가 있으면 지연 발생
+ * 실제 행사 데이터 연동 시 이 부분을 실제 데이터로 교체
  */
 function simulateEventFactor(routeNumber: string, stopId: string, rng: () => number): { label: string; factor: number } {
   const r = rng();
@@ -183,6 +250,11 @@ function simulateEventFactor(routeNumber: string, stopId: string, rng: () => num
 /**
  * 기점 출발 예측 시뮬레이션
  * 앞 운행의 실제 출발 기록 기반으로 예측
+ * 
+ * 가정:
+ * - 시간표 기준 출발 시각에서 확률적 지연 발생
+ * - 차고지 혼잡, 기사 준비 등 요인 반영
+ * - 20% 확률로 추가 지연 event 발생
  */
 function simulateOriginDeparture(
   route: BusRoute,
@@ -217,15 +289,23 @@ function simulateOriginDeparture(
 }
 
 /**
- * 정류장 도착 시간 예측 시뮬레이션
+ * 정류장 도착 시간 예측 시뮬레이션 (과정 데이터 포함)
  * 기점 출발 + 구간 주행 + 교차로 신호 + 날씨 + 행사 반영
+ * 
+ * 예측 과정:
+ * 1. 기점 출발 시각 예측 (시간표 + 지연)
+ * 2. 구간별 주행 시간 합산 (구간 수 × 평균 구간 시간)
+ * 3. 교차로 신호 지연 누적
+ * 4. 날씨/행사 계수 적용
+ * 5. 최종 도착 시간 계산
  */
 export function predictArrival(
   routeNumber: string,
   stopId: string,
-  seed?: number
+  userSeed?: number
 ): PredictionResult {
-  const rng = seededRandom(seed || Date.now());
+  const seed = generateSeed(routeNumber, stopId, userSeed);
+  const rng = seededRandom(seed);
   const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
   const stop = SIMULATED_STOPS.find(s => s.id === stopId);
   
@@ -238,30 +318,35 @@ export function predictArrival(
     throw new Error(`${routeNumber}번은 ${stop.name} 정류장에 정차하지 않습니다.`);
   }
   
-  // 1. 기점 출발 예측
+  // ===== STEP 1: 기점 출발 예측 =====
   const originDep = simulateOriginDeparture(route, rng);
   
-  // 2. 기점→목적지 구간 주행 시뮬레이션
+  // ===== STEP 2: 구간 주행 시뮬레이션 =====
   const stopIndex = route.stops.indexOf(stopId);
   const originIndex = route.stops.indexOf(route.origin);
   const segmentCount = Math.abs(stopIndex - originIndex);
   
-  // 구간당 평균 소요 시간 (시뮬레이션)
-  const baseSegmentTime = 3 + rng() * 4; // 3~7분/구간
+  // 구간당 평균 소요 시간 (시뮬레이션: 3~7분/구간)
+  const baseSegmentTime = 3 + rng() * 4;
   
-  // 교차로 신호 지연 누적
+  // 교차로 신호 지연 누적 (구간별 정류장의 신호 지연 합산)
   let intersectionDelay = 0;
+  const intersectionDelays: number[] = [];
   for (let i = 0; i < segmentCount; i++) {
     const segStopId = route.stops[Math.min(stopIndex, originIndex) + (stopIndex > originIndex ? i : -i)];
-    intersectionDelay += simulateIntersectionDelay(segStopId, rng);
+    const delay = simulateIntersectionDelay(segStopId, rng);
+    intersectionDelays.push(delay);
+    intersectionDelay += delay;
   }
   
-  // 3. 외부 요인 반영
+  // ===== STEP 3: 외부 요인 =====
   const weather = simulateWeatherFactor(rng);
   const event = simulateEventFactor(routeNumber, stopId, rng);
   
-  // 총 소요 시간 계산
+  // ===== STEP 4: 최종 계산 =====
+  // 주행 시간: 구간 수 × 평균 구간 시간 × 날씨 계수 × 행사 계수
   const drivingTime = segmentCount * baseSegmentTime * weather.factor * event.factor;
+  // 총 소요 시간: 기점 출발 지연 + 주행 시간 + 교차로 지연(초→분 변환)
   const totalMinutes = originDep.delayMinutes + drivingTime + intersectionDelay / 60;
   
   // 현재 시간 기준 도착 시각
@@ -271,8 +356,8 @@ export function predictArrival(
   const arrivalMin = arrivalMinutes % 60;
   const predictedArrival = `${arrivalHour.toString().padStart(2, '0')}:${arrivalMin.toString().padStart(2, '0')}`;
   
-  // 4. 변동계수(CV) 계산 → 신뢰도
-  // 시뮬레이션에서는 예측 시간 주변의 분산으로 CV 생성
+  // ===== STEP 5: 변동계수(CV) 및 신뢰도 =====
+  // 시뮬레이션 CV: 예측 시간 주변의 분산으로 생성 (실제 데이터 기반 CV 계산 필요)
   const baseCV = 0.15 + rng() * 0.35; // 0.15~0.5
   const cv = Math.round(baseCV * 100) / 100;
   
@@ -281,29 +366,60 @@ export function predictArrival(
   else if (cv < 0.38) confidence = '보통';
   else confidence = '낮음';
   
-  // 5. 신뢰 구간 (분)
+  // 신뢰 구간 (분)
   const margin = totalMinutes * cv;
   const confidenceInterval = {
     min: Math.round(totalMinutes - margin),
     max: Math.round(totalMinutes + margin),
   };
   
-  // 6. 영향 요인 목록
+  // ===== 영향 요인 요약 =====
   const factors: string[] = [];
   if (weather.factor !== 1.0) factors.push(`날씨: ${weather.label} (${Math.round((weather.factor - 1) * 100)}% 지연)`);
   if (event.factor !== 1.0) factors.push(`행사: ${event.label} (${Math.round((event.factor - 1) * 100)}% 지연)`);
-  if (intersectionDelay > 60) factors.push(`교차로 신호 정체 누적: ${Math.round(intersectionDelay)}초`);
+  if (intersectionDelay > 60) factors.push(`교차로 신호 정체 누적: 약 ${Math.round(intersectionDelay)}초`);
   if (originDep.delayMinutes > 5) factors.push(`기점 출발 지연: +${Math.round(originDep.delayMinutes)}분`);
-  if (segmentCount > 2) factors.push(`장거리 구간 (${segmentCount}개 구간)`);
+  if (segmentCount > 2) factors.push(`장거리 구간 (${segmentCount}개 구간 통과)`);
   if (factors.length === 0) factors.push('예측에 영향을 주는 특이 요인 없음');
   
-  // 7. 다음 버스 정보 (간격)
+  // ===== 다음 버스 정보 =====
   const nextBusInfo = {
     headway: route.headwayMin,
     gapToNext: Math.round(originDep.gapToNext * 10) / 10,
     alert: originDep.gapToNext < route.headwayMin * 0.5 
       ? '앞차와 간격이 좁습니다. 속도 조절이 필요할 수 있어요.' 
       : undefined,
+  };
+  
+  // ===== 예측 과정 (시각화용) =====
+  const process: PredictionProcess = {
+    step1_origin: {
+      scheduledTime: originDep.scheduled,
+      predictedDeparture: originDep.predicted,
+      delayMinutes: Math.round(originDep.delayMinutes * 10) / 10,
+    },
+    step2_segments: {
+      count: segmentCount,
+      averageTimePerSegment: Math.round(baseSegmentTime * 10) / 10,
+      totalDrivingTime: Math.round(drivingTime * 10) / 10,
+      intersectionDelaySeconds: Math.round(intersectionDelay),
+    },
+    step3_factors: {
+      weather: weather,
+      event: event,
+      intersectionDelay: Math.round(intersectionDelay),
+      originDelay: Math.round(originDep.delayMinutes * 10) / 10,
+      segmentCount: segmentCount,
+      segmentTimePer: Math.round(baseSegmentTime * 10) / 10,
+    },
+    step4_final: {
+      totalMinutes: Math.round(totalMinutes),
+      predictedArrival,
+      predictedMinutesFromNow: Math.round(totalMinutes),
+      cv,
+      confidenceInterval,
+      confidence,
+    },
   };
   
   return {
@@ -317,6 +433,8 @@ export function predictArrival(
     factors,
     confidenceInterval,
     nextBusInfo,
+    process,
+    seed,
   };
 }
 
@@ -325,7 +443,7 @@ export function predictArrival(
  */
 export function predictOriginDeparture(
   routeNumber: string,
-  seed?: number
+  userSeed?: number
 ): {
   routeNumber: string;
   originName: string;
@@ -337,8 +455,10 @@ export function predictOriginDeparture(
   isSimulation: true;
   factors: string[];
   alert?: string;
+  seed?: number;
 } {
-  const rng = seededRandom(seed || Date.now());
+  const seed = generateSeed(routeNumber, 'origin', userSeed);
+  const rng = seededRandom(seed);
   const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
   
   if (!route) throw new Error('노선을 찾을 수 없습니다.');
@@ -365,6 +485,7 @@ export function predictOriginDeparture(
     alert: dep.gapToNext < route.headwayMin * 0.5
       ? `앞차와 ${Math.round(dep.gapToNext)}분 간격으로 가깝습니다. 기사님, 속도 조절을 고려해 주세요.`
       : undefined,
+    seed,
   };
 }
 
@@ -380,13 +501,4 @@ export function getBusRoutes(): BusRoute[] {
  */
 export function getBusStops(): BusStop[] {
   return SIMULATED_STOPS;
-}
-
-/**
- * 노선에 속하는 정류장만 반환
- */
-export function getStopsForRoute(routeNumber: string): BusStop[] {
-  const route = SIMULATED_ROUTES.find(r => r.number === routeNumber);
-  if (!route) return [];
-  return SIMULATED_STOPS.filter(s => route.stops.includes(s.id));
 }

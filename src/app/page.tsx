@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import PredictionResult from '@/components/PredictionResult';
 import OriginPredict from '@/components/OriginPredict';
 import FeatureSection from '@/components/FeatureSection';
+import PredictionProcessPanel from '@/components/PredictionProcessPanel';
 import { BusRoute, BusStop, PredictionResult as PredictionResultType } from '@/lib/simulator';
 
 export default function Home() {
@@ -234,8 +235,15 @@ export default function Home() {
 
             {/* 예측 결과 */}
             {prediction && (
-              <div className="mt-6 animate-fade-in">
+              <div className="mt-6 animate-fade-in space-y-4">
                 <PredictionResult result={prediction} />
+                {prediction.process && (
+                  <PredictionProcessPanel 
+                    process={prediction.process} 
+                    routeNumber={prediction.routeNumber}
+                    stopName={prediction.stopName}
+                  />
+                )}
               </div>
             )}
           </div>

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { predictArrival, getBusRoutes, getBusStops, getStopsForRoute } from '@/lib/simulator';
+import { predictArrival, getBusRoutes, getBusStops } from '@/lib/simulator';
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
